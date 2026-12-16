@@ -1,6 +1,6 @@
 # SwiftFTP
 
-A simple synchronous Swift client for FTP, FTPS, and SFTP, backed by [libcurl](https://curl.se/libcurl/) via [curl-apple](https://github.com/nohackjustnoobb/curl-apple). Directory listings return names, and transfers use Foundation `Data`.
+A simple synchronous Swift client for FTP, FTPS, and SFTP, backed by [libcurl](https://curl.se/libcurl/) via [curl-apple](https://github.com/nohackjustnoobb/curl-apple). Directory listings can include metadata, and transfers use Foundation `Data`.
 
 ## Installation
 
@@ -52,9 +52,8 @@ Upload and download progress callbacks are optional and run synchronously. The t
 Paths are relative to the base URL. Move uses the server's rename operation and requires an existing destination directory.
 
 - `createDirectory(_:)` creates a directory under an existing parent. `removeDirectory(_:)` removes an empty directory.
-- `fileInfo(_:)` returns the file size and modification date when the server provides them.
 - `download(_:from:)` returns the remaining bytes from a specified offset.
-- `features()` returns the FTP or FTPS server's advertised extensions. `listDetails(_:)` and `itemInfo(_:)` return structured facts on servers that support MLSD and MLST respectively.
+- `listDetails(_:)` and `itemInfo(_:)` expose the facts available from the server. Common keys include `type` (`file`, `dir`, or `slink`), `size` in bytes, and `modify` as a UTC timestamp. FTP and FTPS use MLSD and MLST, with a size and timestamp query as an `itemInfo(_:)` fallback. SFTP uses the long listing and stores its displayed timestamp as `sftp.mtime`. `itemInfo(_:)` adds an exact `modify` timestamp when libcurl can retrieve it.
 
 ## Pre-commit hook
 

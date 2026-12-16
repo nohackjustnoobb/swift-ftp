@@ -108,9 +108,9 @@ private let integrationDirectory = ProcessInfo.processInfo.environment["SWIFTFTP
         #expect(try client.list(folder).contains("data.bin"))
         #expect(throws: FTPClientError.self) { try client.removeDirectory(folder) }
 
-        let info = try client.fileInfo(path)
-        #expect(info.size == Int64(data.count))
-        #expect(info.modificationDate != nil)
+        let info = try client.itemInfo(path)
+        #expect(info.facts["size"] == String(data.count))
+        #expect(info.facts["modify"] != nil)
         var resumeProgress: [(bytes: Int64, total: Int64?)] = []
         let resumed = try client.download(path, from: 3) { resumeProgress.append(($0, $1)) }
         #expect(resumed == Data(data.dropFirst(3)))
@@ -144,8 +144,6 @@ private let integrationDirectory = ProcessInfo.processInfo.environment["SWIFTFTP
         let data = Data([1, 2, 3])
         try client.upload(data, to: path)
 
-        let features = try client.features()
-        #expect(features.contains { $0.hasPrefix("MLST ") })
         let entry = try #require(client.listDetails("archive dir").first { $0.name == name })
         #expect(entry.facts["type"] == "file")
         #expect(entry.facts["size"] == "3")
@@ -153,14 +151,42 @@ private let integrationDirectory = ProcessInfo.processInfo.environment["SWIFTFTP
 
         let item = try client.itemInfo(path)
         #expect(item.name.hasSuffix(name))
-        #expect(item.facts["size"] == "3")
+        #expect(item.facts["size"] == String(data.count))
+        #expect(item.facts["modify"] != nil)
         #expect(try client.itemInfo("archive dir").facts["type"] == "dir")
     }
 
-    @Test func featuresOnImplicitFTPS() throws {
+    @Test func sftpStructuredMetadata() throws {
         let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
-        let client = try Endpoint.implicitFTPS.client(trustDirectory: directory)
-        #expect(try client.features().contains("SIZE"))
+        let client = try Endpoint.sftp.client(trustDirectory: directory)
+        let folder = "metadata \(UUID())"
+        let name = " leading space\n漢字 -> #?;%25.bin\r"
+        let path = "\(folder)/\(name)"
+        let data = Data([1, 2, 3])
+
+        try client.createDirectory(folder)
+        try client.upload(data, to: path)
+        try client.createDirectory("\(folder)/child")
+        defer {
+            try? client.delete(path)
+            try? client.removeDirectory("\(folder)/child")
+            try? client.removeDirectory(folder)
+        }
+
+        let entries = try client.listDetails(folder)
+        #expect(Set(entries.map(\.name)) == [name, "child"])
+        let file = try #require(entries.first { $0.name == name })
+        #expect(file.facts["type"] == "file")
+        #expect(file.facts["size"] == "3")
+        #expect(entries.first { $0.name == "child" }?.facts["type"] == "dir")
+
+        let item = try client.itemInfo(path)
+        #expect(item.name.hasSuffix(name))
+        #expect(item.facts["type"] == "file")
+        #expect(item.facts["size"] == String(data.count))
+        #expect(item.facts["modify"]?.count == 14)
+        #expect(try client.itemInfo(folder).facts["type"] == "dir")
+        #expect(throws: FTPClientError.self) { try client.itemInfo("\(folder)/missing") }
     }
 
     @Test func allowsUnverifiedSFTPHostWhenOptedIn() throws {

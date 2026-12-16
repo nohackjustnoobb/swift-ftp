@@ -6,7 +6,6 @@ public enum FTPClientError: LocalizedError {
     case invalidRemotePath
     case missingSSHKnownHosts
     case invalidDownloadOffset
-    case requiresFTP
     case invalidServerReply
     case transferFailed(code: Int, message: String)
 
@@ -16,24 +15,17 @@ public enum FTPClientError: LocalizedError {
             case .invalidRemotePath: "Expected a path relative to the server URL."
             case .missingSSHKnownHosts: "SFTP requires a local OpenSSH known_hosts file."
             case .invalidDownloadOffset: "Expected a nonnegative download offset."
-            case .requiresFTP: "This operation requires FTP or FTPS."
             case .invalidServerReply: "The FTP server returned an invalid reply."
             case .transferFailed(let code, let message): "curl error \(code) (\(message))"
         }
     }
 }
 
-/// A path and the metadata facts reported by FTP MLST or MLSD.
+/// A path and the metadata facts reported by the server.
 public struct FTPEntry: Sendable {
     public let name: String
-    /// Fact names are lowercase. Values are preserved as provided by the server.
+    /// Fact names are lowercase. SFTP facts depend on the server's listing format.
     public let facts: [String: String]
-}
-
-/// File metadata. A missing value means the server did not report it.
-public struct FTPFileInfo: Sendable {
-    public let size: Int64?
-    public let modificationDate: Date?
 }
 
 /// Reports transferred bytes and the total, which is nil while unknown.
@@ -55,6 +47,7 @@ public struct FTPClient: Sendable {
         let progress: FTPProgressHandler?
         let isUpload: Bool
         let isResumedDownload: Bool
+        let receiveChunk: ((UnsafeRawBufferPointer) -> Void)?
     }
 
     private static let pathCharacters = CharacterSet.urlPathAllowed.subtracting(
@@ -105,10 +98,11 @@ public struct FTPClient: Sendable {
         return Self.lines(in: data).filter { ![".", ".."].contains($0) }
     }
 
-    /// Returns structured directory entries using MLSD on FTP or FTPS.
+    /// Returns structured directory entries over FTP, FTPS, or SFTP.
     public func listDetails(_ path: String = "") throws -> [FTPEntry] {
-        guard !usesSFTP else { throw FTPClientError.requiresFTP }
-        let data = try transfer(CCURL_LIST_DETAILS, url: remoteURL(path, isDirectory: true))
+        let url = try remoteURL(path, isDirectory: true)
+        if usesSFTP { return try sftpListDetails(url) }
+        let data = try transfer(CCURL_LIST_DETAILS, url: url)
         return try Self.lines(in: data).map(Self.parseEntry)
             .filter { entry in
                 ![".", ".."].contains(entry.name)
@@ -116,31 +110,39 @@ public struct FTPClient: Sendable {
             }
     }
 
-    /// Returns the structured metadata of a file or directory using FTP or FTPS MLST.
+    /// Returns the structured metadata of a file or directory over FTP, FTPS, or SFTP.
     public func itemInfo(_ path: String) throws -> FTPEntry {
-        guard !usesSFTP else { throw FTPClientError.requiresFTP }
-        let data = try runCommands(["MLST \(commandPath(path))"], captureReply: true)
+        if usesSFTP { return try sftpItemInfo(path) }
+        let command = "MLST \(try commandPath(path))"
+        let data: Data
+        do {
+            data = try runCommands([command], captureReply: true)
+        } catch FTPClientError.transferFailed(let code, _)
+            where code == Int(CURLE_QUOTE_ERROR.rawValue)
+        {
+            // FTP servers without MLST can still support SIZE and MDTM.
+            let url = try remoteURL(path)
+            return Self.addFileMetadata(
+                try fileMetadata(at: url), to: FTPEntry(name: try resolvedPath(at: url), facts: [:])
+            )
+        }
         guard let entry = Self.replyLines(in: data, code: "250").first else {
             throw FTPClientError.invalidServerReply
         }
-        return try Self.parseEntry(entry)
+        let item = try Self.parseEntry(entry)
+        if item.facts["type"]?.lowercased() == "file",
+            item.facts["size"] == nil || item.facts["modify"] == nil,
+            let info = try? fileMetadata(at: remoteURL(path))
+        {
+            return Self.addFileMetadata(info, to: item)
+        }
+        return item
     }
 
-    /// Returns file size and modification time without downloading the file contents.
-    public func fileInfo(_ path: String) throws -> FTPFileInfo {
+    private func fileMetadata(at url: URL) throws -> CCurlFileInfo {
         var info = CCurlFileInfo()
-        _ = try transfer(CCURL_DOWNLOAD, url: remoteURL(path), fileInfo: &info)
-        return FTPFileInfo(
-            size: info.size < 0 ? nil : Int64(info.size),
-            modificationDate: info.modification_time == -1
-                ? nil : Date(timeIntervalSince1970: TimeInterval(info.modification_time)))
-    }
-
-    /// Returns the extension lines advertised by an FTP or FTPS server through FEAT.
-    public func features() throws -> [String] {
-        guard !usesSFTP else { throw FTPClientError.requiresFTP }
-        let data = try runCommands(["FEAT"], captureReply: true)
-        return Self.replyLines(in: data, code: "211")
+        _ = try transfer(CCURL_DOWNLOAD, url: url, fileInfo: &info)
+        return info
     }
 
     /// Downloads a file relative to the base URL.
@@ -164,7 +166,8 @@ public struct FTPClient: Sendable {
         } catch let error as FTPClientError {
             // libcurl's SFTP range parser rejects an offset exactly at the end of the file.
             if usesSFTP, case .transferFailed(let code, _) = error,
-                code == Int(CURLE_RANGE_ERROR.rawValue), (try? fileInfo(path).size) == offset
+                code == Int(CURLE_RANGE_ERROR.rawValue),
+                let info = try? fileMetadata(at: remoteURL(path)), info.size == curlOffset
             {
                 progress?(0, 0)
                 return Data()
@@ -231,8 +234,7 @@ public struct FTPClient: Sendable {
         return try transfer(CCURL_DOWNLOAD, url: url, commands: quotes, captureReply: captureReply)
     }
 
-    private func commandPath(_ path: String) throws -> String {
-        let url = try remoteURL(path)
+    private func resolvedPath(at url: URL) throws -> String {
         guard let parsed = curl_url() else { throw Self.transferError(CURLE_OUT_OF_MEMORY) }
         defer { curl_url_cleanup(parsed) }
 
@@ -244,8 +246,14 @@ public struct FTPClient: Sendable {
         defer { curl_free(encoded) }
 
         guard let pathname = String(cString: encoded).removingPercentEncoding,
-            !pathname.hasSuffix("/"),
-            !pathname.utf8.contains(where: { $0 == 0 || (!usesSFTP && $0 < 32) })
+            !pathname.utf8.contains(0)
+        else { throw FTPClientError.invalidRemotePath }
+        return pathname
+    }
+
+    private func commandPath(_ path: String) throws -> String {
+        let pathname = try resolvedPath(at: remoteURL(path))
+        guard !pathname.hasSuffix("/"), usesSFTP || !pathname.utf8.contains(where: { $0 < 32 })
         else { throw FTPClientError.invalidRemotePath }
         if !usesSFTP {
             // FTP's first URL slash separates the host from the path.
@@ -260,14 +268,172 @@ public struct FTPClient: Sendable {
         return "\"\(escaped)\""
     }
 
+    private static let sftpListingPattern = try! NSRegularExpression(
+        pattern:
+            #"\A([bcdlps-][rwxstST-]{9})[+@.]?[ \t]+[0-9]+[ \t]+(\S+)[ \t]+(\S+)[ \t]+([0-9]+(?:,[ \t]+[0-9]+)?)[ \t]+(\S+[ \t]+[0-9]{1,2}[ \t]+(?:[0-9]{4}|[0-9]{1,2}:[0-9]{2}))[ \t]([\s\S]+)\z"#
+    )
+
+    private static func parseSFTPEntry(_ line: String) -> FTPEntry? {
+        let raw = line as NSString
+        guard
+            let match = sftpListingPattern.firstMatch(
+                in: line, range: NSRange(location: 0, length: raw.length))
+        else { return nil }
+
+        let mode = raw.substring(with: match.range(at: 1))
+        let owner = raw.substring(with: match.range(at: 2))
+        let group = raw.substring(with: match.range(at: 3))
+        let size = raw.substring(with: match.range(at: 4))
+        let time = raw.substring(with: match.range(at: 5))
+        let name = raw.substring(with: match.range(at: 6))
+        let type: String
+        switch mode.first { case "-": type = "file" case "d": type = "dir" case "l": type = "slink"
+            case "b": type = "block"
+            case "c": type = "char"
+            case "p": type = "fifo"
+            case "s": type = "socket"
+            default: return nil
+        }
+        var facts = [
+            "type": type, "sftp.permissions": mode, "unix.owner": owner, "unix.group": group,
+            "sftp.mtime": time
+        ]
+        if let size = UInt64(size) { facts["size"] = String(size) }
+        return FTPEntry(name: name, facts: facts)
+    }
+
+    private func sftpListDetails(_ url: URL) throws -> [FTPEntry] {
+        var entries: [FTPEntry] = []
+        var needsNames = false
+
+        // The bundled curl writes each SFTP long entry in one callback, including its final LF.
+        // Preserve that boundary because SFTP filenames can contain LF or CR.
+        _ = try transfer(
+            CCURL_DOWNLOAD, url: url,
+            receiveChunk: { bytes in
+                guard bytes.last == 0x0A,
+                    let entry = Self.parseSFTPEntry(
+                        String(decoding: bytes.dropLast(), as: UTF8.self))
+                else {
+                    needsNames = true
+                    return
+                }
+                needsNames = needsNames || entry.facts["type"] == "slink"
+                entries.append(entry)
+            })
+        if !needsNames { return entries.filter { $0.name != "." && $0.name != ".." } }
+
+        // SFTP long names are display strings.
+        // A server can use a different format,and curl appends a link target to symlink entries.
+        // Fetch the exact names when we cannot extract them unambiguously from the long listing.
+        var names: [String] = []
+        var isName = true
+        _ = try transfer(
+            CCURL_LIST, url: url,
+            receiveChunk: { bytes in
+                // In names-only mode the bundled curl writes the filename and LF separately.
+                if isName { names.append(String(decoding: bytes, as: UTF8.self)) }
+                isName.toggle()
+            })
+
+        let ordinary = Dictionary(
+            entries.filter { $0.facts["type"] != "slink" }.map { (Data($0.name.utf8), $0.facts) },
+            uniquingKeysWith: { first, _ in first })
+        let possibleLinks = Set(names.map { Data($0.utf8) }).subtracting(ordinary.keys)
+        var links: [Data: [String: String]] = [:]
+        for entry in entries where entry.facts["type"] == "slink" {
+            let parts = entry.name.components(separatedBy: " -> ")
+            var prefix = parts[0]
+            var matches: [Data] = []
+            for part in parts.dropFirst() {
+                let candidate = Data(prefix.utf8)
+                if possibleLinks.contains(candidate) { matches.append(candidate) }
+                prefix += " -> " + part
+            }
+            if matches.count == 1 { links[matches[0]] = entry.facts }
+        }
+
+        return names.filter { $0 != "." && $0 != ".." }
+            .map { name in
+                let key = Data(name.utf8)
+                return FTPEntry(name: name, facts: ordinary[key] ?? links[key] ?? [:])
+            }
+    }
+
+    private func sftpItemInfo(_ path: String) throws -> FTPEntry {
+        let url = try remoteURL(path)
+        let resolved = try resolvedPath(at: url)
+        let pathname = resolved.hasSuffix("/") ? String(resolved.dropLast()) : resolved
+        let entry: FTPEntry?
+        if pathname.isEmpty || pathname == "/~" {
+            _ = try sftpListDetails(url)
+            entry = FTPEntry(name: resolved, facts: ["type": "dir"])
+        } else {
+            guard let separator = pathname.lastIndex(of: "/"),
+                let parentPath = pathname[...separator]
+                    .addingPercentEncoding(withAllowedCharacters: Self.pathCharacters)
+            else { throw FTPClientError.invalidRemotePath }
+            let name = pathname[pathname.index(after: separator)...]
+            var parent = base
+            parent.percentEncodedPath = parentPath
+            guard let parentURL = parent.url else { throw FTPClientError.invalidRemotePath }
+
+            do {
+                entry = try sftpListDetails(parentURL)
+                    .first { $0.name.utf8.elementsEqual(name.utf8) }
+            } catch FTPClientError.transferFailed(let code, _)
+                where code == Int(CURLE_REMOTE_ACCESS_DENIED.rawValue)
+            {
+                // A server can allow stat on an entry without allowing its parent to be listed.
+                entry = nil
+            }
+        }
+
+        let item = FTPEntry(name: resolved, facts: entry?.facts ?? [:])
+        let type = item.facts["type"]
+        // curl's STAT follows links. The listing supplies facts about the link itself.
+        guard type == nil || type == "file" || type == "dir" else { return item }
+
+        let statURL =
+            type == "dir" && !resolved.hasSuffix("/")
+            ? url.appendingPathComponent("", isDirectory: true) : url
+        do {
+            return Self.addFileMetadata(try fileMetadata(at: statURL), to: item)
+        } catch FTPClientError.transferFailed(let code, _)
+            where entry != nil && code == Int(CURLE_REMOTE_ACCESS_DENIED.rawValue)
+        {
+            // File metadata may still be visible in the listing when open is forbidden.
+            return item
+        }
+    }
+
+    private static let factDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMddHHmmss"
+        return formatter
+    }()
+
+    private static func addFileMetadata(_ info: CCurlFileInfo, to entry: FTPEntry) -> FTPEntry {
+        var facts = entry.facts
+        if facts["size"] == nil, info.size >= 0 { facts["size"] = String(info.size) }
+        if facts["modify"] == nil, info.modification_time != -1 {
+            let date = Date(timeIntervalSince1970: TimeInterval(info.modification_time))
+            facts["modify"] = factDateFormatter.string(from: date)
+        }
+        return FTPEntry(name: entry.name, facts: facts)
+    }
+
     private func transfer(
         _ operation: CCurlOperation, url: URL, upload: Data = Data(),
         commands: UnsafeMutablePointer<curl_slist>? = nil, captureReply: Bool = false,
         offset: curl_off_t = 0, fileInfo: UnsafeMutablePointer<CCurlFileInfo>? = nil,
-        progress: FTPProgressHandler? = nil
+        progress: FTPProgressHandler? = nil, receiveChunk: ((UnsafeRawBufferPointer) -> Void)? = nil
     ) throws -> Data {
         var context = TransferContext(
-            progress: progress, isUpload: operation == CCURL_UPLOAD, isResumedDownload: offset > 0)
+            progress: progress, isUpload: operation == CCURL_UPLOAD, isResumedDownload: offset > 0,
+            receiveChunk: receiveChunk)
         let progressCallback: curl_xferinfo_callback? =
             progress == nil
             ? nil
@@ -290,10 +456,13 @@ public struct FTPClient: Sendable {
                     { buffer, size, count, context in
                         let length = size * count
                         if let buffer, let context, length > 0 {
-                            context.assumingMemoryBound(to: TransferContext.self).pointee.response
-                                .append(
-                                    contentsOf: UnsafeRawBufferPointer(start: buffer, count: length)
-                                )
+                            let bytes = UnsafeRawBufferPointer(start: buffer, count: length)
+                            let state = context.assumingMemoryBound(to: TransferContext.self)
+                            if let receiveChunk = state.pointee.receiveChunk {
+                                receiveChunk(bytes)
+                            } else {
+                                state.pointee.response.append(contentsOf: bytes)
+                            }
                         }
                         return length
                     }, contextPointer, bytes.baseAddress, bytes.count,
