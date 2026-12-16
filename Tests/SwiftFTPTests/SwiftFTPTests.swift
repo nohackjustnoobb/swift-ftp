@@ -4,6 +4,18 @@ import Testing
 
 private let integrationDirectory = ProcessInfo.processInfo.environment["SWIFTFTP_INTEGRATION_DIR"]
 
+@Test func sftpRequiresKnownHostsByDefault() throws {
+    let address = try #require(URL(string: "sftp://example.com/files/"))
+    #expect(throws: FTPClientError.self) { try FTPClient(baseURL: address) }
+    _ = try FTPClient(baseURL: address, allowUnverifiedSSHHost: true)
+
+    let remoteKnownHosts = try #require(URL(string: "https://example.com/known_hosts"))
+    #expect(throws: FTPClientError.self) {
+        try FTPClient(
+            baseURL: address, sshKnownHostsFile: remoteKnownHosts, allowUnverifiedSSHHost: true)
+    }
+}
+
 @Suite(.serialized, .enabled(if: integrationDirectory != nil)) struct FTPIntegrationTests {
     enum Endpoint: CaseIterable, Sendable {
         case ftp, implicitFTPS, explicitFTPS, sftp
@@ -149,6 +161,21 @@ private let integrationDirectory = ProcessInfo.processInfo.environment["SWIFTFTP
         let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
         let client = try Endpoint.implicitFTPS.client(trustDirectory: directory)
         #expect(try client.features().contains("SIZE"))
+    }
+
+    @Test func allowsUnverifiedSFTPHostWhenOptedIn() throws {
+        let address = try #require(URL(string: "sftp://127.0.0.1:2222/~/files"))
+        let client = try FTPClient(
+            baseURL: address, username: "ftpuser", password: "test-password",
+            allowUnverifiedSSHHost: true)
+        #expect(try client.list().contains("archive dir"))
+
+        let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
+        let verifyingClient = try FTPClient(
+            baseURL: address, username: "ftpuser", password: "test-password",
+            sshKnownHostsFile: directory.appendingPathComponent("empty_known_hosts"),
+            allowUnverifiedSSHHost: true)
+        #expect(throws: FTPClientError.self) { try verifyingClient.list() }
     }
 
     @Test(arguments: [Endpoint.implicitFTPS, .explicitFTPS, .sftp]) func rejectsUntrustedServer(

@@ -45,6 +45,8 @@ try client.delete("renamed.pdf")
 
 Use `ftps://` for implicit FTPS, or `ftp://` with `explicitTLS: true` for explicit FTPS. For a private TLS CA, pass its PEM file URL as `tlsCAFile`. Use `sftp://` with a local OpenSSH `sshKnownHostsFile` to verify the server's SSH key.
 
+To connect without a `known_hosts` file, pass `allowUnverifiedSSHHost: true` to `FTPClient`. This skips server host-key verification when the file argument is omitted. If you supply a file, SwiftFTP still verifies the key against it.
+
 Upload and download progress callbacks are optional and run synchronously. The total is `nil` while unknown. For offset downloads, progress counts only the bytes after the offset.
 
 Paths are relative to the base URL. Move uses the server's rename operation and requires an existing destination directory.

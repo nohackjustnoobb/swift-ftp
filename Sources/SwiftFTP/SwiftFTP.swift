@@ -66,13 +66,28 @@ public struct FTPClient: Sendable {
         baseURL: URL, username: String? = nil, password: String? = nil, explicitTLS: Bool = false,
         tlsCAFile: URL? = nil, sshKnownHostsFile: URL? = nil
     ) throws {
+        try self.init(
+            baseURL: baseURL, username: username, password: password, explicitTLS: explicitTLS,
+            tlsCAFile: tlsCAFile, sshKnownHostsFile: sshKnownHostsFile,
+            allowUnverifiedSSHHost: false)
+    }
+
+    /// Set `allowUnverifiedSSHHost` to allow an SFTP connection without verifying the server's
+    /// host key when no `sshKnownHostsFile` is supplied. A supplied file still verifies the key.
+    public init(
+        baseURL: URL, username: String? = nil, password: String? = nil, explicitTLS: Bool = false,
+        tlsCAFile: URL? = nil, sshKnownHostsFile: URL? = nil, allowUnverifiedSSHHost: Bool
+    ) throws {
         guard let base = URLComponents(url: baseURL, resolvingAgainstBaseURL: true),
             let scheme = base.scheme?.lowercased(), ["ftp", "ftps", "sftp"].contains(scheme),
             let host = base.host, !host.isEmpty, base.query == nil, base.fragment == nil,
             !explicitTLS || scheme == "ftp"
         else { throw FTPClientError.invalidBaseURL }
-        if scheme == "sftp", sshKnownHostsFile?.isFileURL != true {
-            throw FTPClientError.missingSSHKnownHosts
+        if scheme == "sftp" {
+            let allowsMissingFile = allowUnverifiedSSHHost && sshKnownHostsFile == nil
+            guard sshKnownHostsFile?.isFileURL == true || allowsMissingFile else {
+                throw FTPClientError.missingSSHKnownHosts
+            }
         }
 
         self.base = base
