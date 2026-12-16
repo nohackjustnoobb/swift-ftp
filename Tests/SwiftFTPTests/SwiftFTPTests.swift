@@ -4,44 +4,38 @@ import Testing
 
 private let integrationDirectory = ProcessInfo.processInfo.environment["SWIFTFTP_INTEGRATION_DIR"]
 
-@Suite(.serialized, .enabled(if: integrationDirectory != nil))
-struct FTPIntegrationTests {
+@Suite(.serialized, .enabled(if: integrationDirectory != nil)) struct FTPIntegrationTests {
     enum Endpoint: CaseIterable, Sendable {
         case ftp, implicitFTPS, explicitFTPS, sftp
 
         func client(trustDirectory: URL, trusted: Bool = true) throws -> FTPClient {
             let address: String
             let caFile: String?
-            switch self {
-            case .ftp:
+            switch self { case .ftp:
                 address = "ftp://127.0.0.1:2121/files"
                 caFile = nil
-            case .implicitFTPS:
-                address = "ftps://127.0.0.1:2990/files"
-                caFile = "implicit.pem"
-            case .explicitFTPS:
-                address = "ftp://127.0.0.1:2122/%2Ffiles"
-                caFile = "explicit.pem"
-            case .sftp:
-                address = "sftp://127.0.0.1:2222/~/files"
-                caFile = nil
+                case .implicitFTPS:
+                    address = "ftps://127.0.0.1:2990/files"
+                    caFile = "implicit.pem"
+                case .explicitFTPS:
+                    address = "ftp://127.0.0.1:2122/%2Ffiles"
+                    caFile = "explicit.pem"
+                case .sftp:
+                    address = "sftp://127.0.0.1:2222/~/files"
+                    caFile = nil
             }
 
             let knownHosts = trusted ? "known_hosts" : "empty_known_hosts"
             return try FTPClient(
-                baseURL: try #require(URL(string: address)),
-                username: "ftpuser",
-                password: "test-password",
-                explicitTLS: self == .explicitFTPS,
+                baseURL: try #require(URL(string: address)), username: "ftpuser",
+                password: "test-password", explicitTLS: self == .explicitFTPS,
                 tlsCAFile: trusted ? caFile.map { trustDirectory.appendingPathComponent($0) } : nil,
                 sshKnownHostsFile: self == .sftp
-                    ? trustDirectory.appendingPathComponent(knownHosts) : nil
-            )
+                    ? trustDirectory.appendingPathComponent(knownHosts) : nil)
         }
     }
 
-    @Test(arguments: Endpoint.allCases)
-    func uploadListDownload(_ endpoint: Endpoint) throws {
+    @Test(arguments: Endpoint.allCases) func uploadListDownload(_ endpoint: Endpoint) throws {
         let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
         let client = try endpoint.client(trustDirectory: directory)
         let filename = "sample \(UUID()) 漢字 #?;%25.bin"
@@ -66,13 +60,10 @@ struct FTPIntegrationTests {
         let empty = try client.download("empty.bin") { _, total in emptyTotal = total }
         #expect(empty.isEmpty)
         #expect(emptyTotal == 0)
-        #expect(throws: FTPClientError.self) {
-            try client.download("missing-\(UUID()).bin")
-        }
+        #expect(throws: FTPClientError.self) { try client.download("missing-\(UUID()).bin") }
     }
 
-    @Test(arguments: Endpoint.allCases)
-    func moveAndDelete(_ endpoint: Endpoint) throws {
+    @Test(arguments: Endpoint.allCases) func moveAndDelete(_ endpoint: Endpoint) throws {
         let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
         let client = try endpoint.client(trustDirectory: directory)
         let source = #"source "\#(UUID())" \ 漢字 #?;%25.bin"#
@@ -80,28 +71,20 @@ struct FTPIntegrationTests {
         let data = Data([0, 1, 127, 255])
 
         try client.upload(data, to: source)
-        #expect(throws: FTPClientError.self) {
-            try client.move(source, to: "missing-dir/file.bin")
-        }
+        #expect(throws: FTPClientError.self) { try client.move(source, to: "missing-dir/file.bin") }
         #expect(try client.download(source) == data)
 
         try client.move(source, to: moved)
         #expect(try client.download(moved) == data)
-        #expect(throws: FTPClientError.self) {
-            try client.download(source)
-        }
+        #expect(throws: FTPClientError.self) { try client.download(source) }
 
         try client.delete(moved)
-        #expect(throws: FTPClientError.self) {
-            try client.download(moved)
-        }
-        #expect(throws: FTPClientError.self) {
-            try client.delete(moved)
-        }
+        #expect(throws: FTPClientError.self) { try client.download(moved) }
+        #expect(throws: FTPClientError.self) { try client.delete(moved) }
     }
 
-    @Test(arguments: Endpoint.allCases)
-    func directoryMetadataAndResume(_ endpoint: Endpoint) throws {
+    @Test(arguments: Endpoint.allCases) func directoryMetadataAndResume(_ endpoint: Endpoint) throws
+    {
         let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
         let client = try endpoint.client(trustDirectory: directory)
         let folder = "new dir \(UUID()) 漢字"
@@ -111,9 +94,7 @@ struct FTPIntegrationTests {
         try client.createDirectory(folder)
         try client.upload(data, to: path)
         #expect(try client.list(folder).contains("data.bin"))
-        #expect(throws: FTPClientError.self) {
-            try client.removeDirectory(folder)
-        }
+        #expect(throws: FTPClientError.self) { try client.removeDirectory(folder) }
 
         let info = try client.fileInfo(path)
         #expect(info.size == Int64(data.count))
@@ -131,22 +112,19 @@ struct FTPIntegrationTests {
         }
         #expect(remainder.isEmpty)
         #expect(endTotal == 0)
-        #expect(throws: FTPClientError.self) {
-            try client.download(path, from: -1)
-        }
+        #expect(throws: FTPClientError.self) { try client.download(path, from: -1) }
         #expect(throws: FTPClientError.self) {
             try client.download(path, from: Int64(data.count + 1))
         }
 
         try client.delete(path)
         try client.removeDirectory(folder)
-        #expect(throws: FTPClientError.self) {
-            try client.list(folder)
-        }
+        #expect(throws: FTPClientError.self) { try client.list(folder) }
     }
 
-    @Test(arguments: [Endpoint.ftp, .explicitFTPS])
-    func structuredListings(_ endpoint: Endpoint) throws {
+    @Test(arguments: [Endpoint.ftp, .explicitFTPS]) func structuredListings(_ endpoint: Endpoint)
+        throws
+    {
         let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
         let client = try endpoint.client(trustDirectory: directory)
         let name = " leading space \(UUID()) 漢字.bin "
@@ -173,8 +151,9 @@ struct FTPIntegrationTests {
         #expect(try client.features().contains("SIZE"))
     }
 
-    @Test(arguments: [Endpoint.implicitFTPS, .explicitFTPS, .sftp])
-    func rejectsUntrustedServer(_ endpoint: Endpoint) throws {
+    @Test(arguments: [Endpoint.implicitFTPS, .explicitFTPS, .sftp]) func rejectsUntrustedServer(
+        _ endpoint: Endpoint
+    ) throws {
         let directory = URL(fileURLWithPath: try #require(integrationDirectory), isDirectory: true)
         let client = try endpoint.client(trustDirectory: directory, trusted: false)
         do {

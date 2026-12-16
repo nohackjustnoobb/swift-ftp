@@ -54,6 +54,16 @@ Paths are relative to the base URL. Move uses the server's rename operation and 
 - `download(_:from:)` returns the remaining bytes from a specified offset.
 - `features()` returns the FTP or FTPS server's advertised extensions. `listDetails(_:)` and `itemInfo(_:)` return structured facts on servers that support MLSD and MLST respectively.
 
+## Pre-commit hook
+
+Enable automatic Swift formatting once per clone.
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+The hook runs `swift format` with `.swift-format` on staged Swift files and stages the results. If a file has unstaged edits that would be overwritten, the hook asks you to format and stage it manually. If you commit with explicit paths, rerun the command after the hook formats the files.
+
 ## Integration tests
 
 With Docker Compose running on macOS, run:

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+temp_dir=$(mktemp -d)
+trap 'rm -rf -- "$temp_dir"' EXIT
+
+git diff --cached --raw --no-abbrev --no-renames --diff-filter=AMT -z > "$temp_dir/paths"
+paths=()
+working_blobs=()
+while read -r -d '' old_mode new_mode old_blob staged_blob status &&
+    IFS= read -r -d '' path; do
+    case "$path" in
+        *.swift) ;;
+        *) continue ;;
+    esac
+    case "$new_mode" in
+        100644|100755) ;;
+        *) continue ;;
+    esac
+
+    git cat-file blob "$staged_blob" |
+        swift format --configuration .swift-format --assume-filename="$path" - > "$temp_dir/formatted"
+    formatted_blob=$(git hash-object --no-filters "$temp_dir/formatted")
+    if [[ "$formatted_blob" == "$staged_blob" ]]; then
+        continue
+    fi
+
+    if [[ ! -f "$path" || -L "$path" ]]; then
+        printf 'Cannot format %q because the working copy is missing or is a symlink.\n' "$path" >&2
+        exit 1
+    fi
+    working_blob=$(git hash-object -- "$path")
+    if [[ "$working_blob" != "$staged_blob" && "$working_blob" != "$formatted_blob" ]]; then
+        printf 'Cannot format %q while it has unstaged edits. Format and stage the changes you want to commit.\n' "$path" >&2
+        exit 1
+    fi
+
+    git hash-object -w --no-filters "$temp_dir/formatted" > /dev/null
+    git cat-file --filters --path="$path" "$formatted_blob" > "$temp_dir/${#paths[@]}"
+    printf '%s %s\t%s\0' "$new_mode" "$formatted_blob" "$path" >> "$temp_dir/index-updates"
+    paths+=("$path")
+    working_blobs+=("$working_blob")
+done < "$temp_dir/paths"
+
+if (( ${#paths[@]} == 0 )); then
+    exit 0
+fi
+
+for index in "${!paths[@]}"; do
+    path=${paths[$index]}
+    if [[ ! -f "$path" || -L "$path" || $(git hash-object -- "$path") != "${working_blobs[$index]}" ]]; then
+        printf 'Cannot format %q because it changed during the hook. Retry the commit.\n' "$path" >&2
+        exit 1
+    fi
+    if ! cmp -s -- "$temp_dir/$index" "$path"; then
+        cat "$temp_dir/$index" > "$path"
+    fi
+    printf 'Formatted %q\n' "$path"
+done
+
+# Git uses a separate, temporary index for commits that specify paths.
+index_file=${GIT_INDEX_FILE:-}
+case "${index_file##*/}" in
+    next-index-*.lock)
+        printf 'Retry the path-limited commit to include the formatting.\n' >&2
+        exit 1
+        ;;
+esac
+
+git update-index -z --index-info < "$temp_dir/index-updates"
