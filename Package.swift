@@ -21,7 +21,7 @@ let package = Package(
             name: "curl",
             url:
                 "https://github.com/nohackjustnoobb/curl-apple/releases/download/8.24.0/curl.xcframework.zip",
-            checksum: "b89db4b2b301007e5d9f7bd9204cbc212363b42258989bd07a0fcdc4ecc7ecef"),
+            checksum: "3582390fd970d0a60933d51775ac69663a500e5ee88db586a08be569c3b43d4f"),
         // The XCFramework publishes C headers without a module map.
         .target(
             name: "CCurl", dependencies: ["curl"],
